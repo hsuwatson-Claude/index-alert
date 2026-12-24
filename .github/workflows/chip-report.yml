@@ -1,0 +1,39 @@
+# 籌碼報告：本機把 HTML 推到 site/chip/ 後，重新發布整個 site/。和「每日指數提醒」共用同一個網站
+name: 發布籌碼報告
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/chip/**"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: daily-report
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  # 和上傳分成兩個 job，原因見 daily-report.yml 的 deploy
+  deploy:
+    needs: upload
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
