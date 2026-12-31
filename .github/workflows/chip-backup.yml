@@ -1,0 +1,80 @@
+# 籌碼追蹤的雲端備用：本機沒發，才代發。說明在 chip/README.md
+# 只有讀取權限，改不到 site/，不會影響其他報告
+name: 籌碼雲端備用
+
+on:
+  schedule:                     # 備援。準時觸發靠 cron-job.org 呼叫 workflow_dispatch（12:10、20:30）
+    - cron: "20 4 * * 1-5"      # 台灣 12:20 中午
+    - cron: "50 12 * * 1-5"     # 台灣 20:50 晚上
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 中午 noon / 晚上 evening / 測試 test（會發一則標明測試的 Telegram）
+        type: choice
+        options: [noon, evening, test]
+        default: test
+
+permissions:
+  contents: read
+
+env:
+  LIVE: "0"                     # 0 = 只試跑，不發訊息；1 = 真的代發
+
+concurrency:                    # 一次只跑一個，備援要排隊等前一個結束，才看得到它有沒有發過
+  group: chip-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 280        # 晚上最久等到 00:20 左右
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}   # 抓最新版本，不是觸發當下的版本
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - run: pip install -q requests
+
+      # 歷史資料和「代發過」的紀錄。每次存成新的一份，下次拿最新的
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            chip/cache
+            chip/state
+          key: chip-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: chip-
+
+      # 暫時的：櫃買中心從這裡連很不穩，30 天的歷史資料抓不完，先拿本機的。已經有的不覆蓋。
+      # 正式打開代發時，連同 chip-seed 分支一起刪掉
+      - name: 補上起始歷史資料
+        run: |
+          git fetch -q --depth 1 origin chip-seed || exit 0
+          git archive FETCH_HEAD cache | tar x -C chip --skip-old-files
+          ls chip/cache | wc -l
+
+      - name: 檢查，需要時代發
+        env:
+          MODE: ${{ inputs.mode || (github.event.schedule == '20 4 * * 1-5' && 'noon' || 'evening') }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python chip/cloud.py "$MODE"
+
+      - uses: actions/cache/save@v6
+        if: always()
+        with:
+          path: |
+            chip/cache
+            chip/state
+          key: chip-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: 程式沒跑起來也要通知
+        if: failure() && env.LIVE == '1'
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          [ -f "$RUNNER_TEMP/told" ] || curl -sS --data-urlencode "text=⚠ 籌碼雲端備用沒跑起來，原因看 GitHub 的 Actions 頁面" -d "chat_id=$CHAT_ID" "https://api.telegram.org/bot$TOKEN/sendMessage" > /dev/null
