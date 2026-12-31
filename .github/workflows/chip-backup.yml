@@ -3,7 +3,8 @@
 name: 籌碼雲端備用
 
 on:
-  schedule:                     # 備援。準時觸發靠 cron-job.org 呼叫 workflow_dispatch（12:10、20:30）
+  # 準時觸發靠 cron-job.org 呼叫 workflow_dispatch：中午 12:10、12:25，晚上 20:30、20:55
+  schedule:                     # 最後一道備援，實際上常晚好幾小時才跑
     - cron: "20 4 * * 1-5"      # 台灣 12:20 中午
     - cron: "50 12 * * 1-5"     # 台灣 20:50 晚上
   workflow_dispatch:
@@ -12,7 +13,7 @@ on:
         description: 中午 noon / 晚上 evening / 測試 test（會發一則標明測試的 Telegram）
         type: choice
         options: [noon, evening, test]
-        default: test
+        required: true          # 不給預設值，免得 cron-job.org 漏填時變成一直發測試訊息
 
 permissions:
   contents: read
@@ -23,11 +24,12 @@ env:
 concurrency:                    # 一次只跑一個，備援要排隊等前一個結束，才看得到它有沒有發過
   group: chip-backup
   cancel-in-progress: false
+  queue: max                    # 預設只能排一個，後來的會把前一個擠掉，而且不會通知
 
 jobs:
   backup:
     runs-on: ubuntu-latest
-    timeout-minutes: 280        # 晚上最久等到 00:20 左右
+    timeout-minutes: 350        # 晚上最久等到 00:40 左右，再加寬限和重跑。GitHub 上限 360
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,7 +74,7 @@ jobs:
           key: chip-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: 程式沒跑起來也要通知
-        if: failure() && env.LIVE == '1'
+        if: (failure() || cancelled()) && env.LIVE == '1'   # 超過時間上限算 cancelled
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

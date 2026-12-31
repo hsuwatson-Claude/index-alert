@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time
 import types
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import requests
@@ -77,13 +77,32 @@ def telegram(text, attachment=None):
         if code != 200:
             raise RuntimeError(f"Telegram {method} 回應 {code}")
 
-    retry(lambda: call("sendMessage", json={"chat_id": chat, "text": text}), 3, 10)
+    quiet = datetime.now().hour < 7  # 排程拖到半夜才跑時，訊息照送但不要響
+    retry(lambda: call("sendMessage", json={"chat_id": chat, "text": text, "disable_notification": quiet}), 3, 10)
     if attachment:
         try:
-            retry(lambda: call("sendDocument", data={"chat_id": chat},
+            retry(lambda: call("sendDocument", data={"chat_id": chat, "disable_notification": quiet},
                                files={"document": (attachment.name, attachment.read_bytes(), "text/html")}), 3, 10)
         except RuntimeError:
             tracker.log("文字已送出，附檔送不出去")  # 不往外丟，不然整份重跑會再發一次文字
+
+
+_tpex, _load_ex_rights = tracker.md._tpex, tracker.md.load_ex_rights
+
+
+def tpex(path, d, **extra):
+    """櫃買中心從雲端連常失敗。證交所也沒有行情，就是休市或還沒公布，不必等櫃買回答，不然休市日會報失敗"""
+    try:
+        return _tpex(path, d, **extra)
+    except Exception:
+        if path.startswith("afterTrading") and not tracker.md._twse("afterTrading/MI_INDEX", d, type="ALLBUT0999"):
+            return None
+        raise
+
+
+tracker.md._tpex = tpex
+# tracker.py 抓不到除權息表時會照出報告，只加一行警告，所以要在這裡先多試幾次
+tracker.md.load_ex_rights = lambda *a: retry(lambda: _load_ex_rights(*a), 3, 60)
 
 
 def note(msg):
@@ -136,25 +155,28 @@ def already_done(name):
     return False
 
 
-def run(mode):
-    now, today = datetime.now(), date.today()
-    name = f"{today}_{mode}.html"
+def warn(name, text):
+    """沒發成的通知。同一份報告只講一次"""
+    if LIVE and not (STATE / f"{name}.warned").exists():
+        telegram(text)
+        mark(f"{name}.warned")
+
+
+def run(mode, day, name):
+    now = datetime.now()
     tracker.notify = lambda title, sections, path: deliver(name, title, sections, path)
     if mode == "noon":
         if LIVE and already_done(name):
             return
         if f"{now:%H:%M}" >= NOON_LATEST:
-            if tracker.md.fetch_realtime([("2330", "tse")])["2330"]["date"] == today and LIVE:
-                telegram("⚠ 今天中午的籌碼提醒沒發：本機沒跑，雲端也太晚才啟動")
-                mark(name)
+            if tracker.md.fetch_realtime([("2330", "tse")])["2330"]["date"] == day:
+                warn(name, "⚠ 今天中午的籌碼提醒沒發：本機沒跑，雲端也太晚才啟動")
             note(f"{now:%H:%M} 才啟動，太晚了，不產生中午的報告")
             return
         retry(lambda: tracker.noon(ARGS), 3, 180)
     else:
-        if now.hour < 15:  # 排程拖到隔天才跑。漏掉的那份，本機開機後會自己補
-            note(f"{now:%H:%M} 才啟動，不處理")
-            return
-        if not tracker.wait_for_chips(today):
+        # 就算本機已經發了也要抓，雲端明天才有今天的資料可用
+        if not tracker.wait_for_chips(day):
             return
         for _ in range(GRACE_MINUTES):
             if published(name):
@@ -162,7 +184,7 @@ def run(mode):
             time.sleep(60)
         if LIVE and already_done(name):
             return
-        retry(lambda: tracker.evening_report(today, ARGS), 5, 180)  # 櫃買中心常逾時，抓到的會留著，重跑會接著抓
+        retry(lambda: tracker.evening_report(day, ARGS), 5, 180)  # 櫃買中心常逾時，抓到的會留著，重跑會接著抓
 
 
 def test():
@@ -179,12 +201,19 @@ def test():
 
 
 def main(mode):
+    day = date.today()
+    if mode == "evening" and datetime.now().hour < 15:  # GitHub 的排程常晚好幾小時，拖過半夜就是前一天的
+        day -= timedelta(days=1)
+    name = f"{day}_{mode}.html"
     try:
-        test() if mode == "test" else run(mode)
+        test() if mode == "test" else run(mode, day, name)
     except Exception as e:
         note(f"{mode} 失敗：{type(e).__name__} {str(e)[:150]}")
         if LIVE:
-            telegram(f"⚠ 籌碼雲端備用執行失敗（{mode}）\n{type(e).__name__}: {str(e)[:150]}")
+            if published(name):
+                note("本機已經發了，不用通知失敗")
+            else:
+                warn(name, f"⚠ 籌碼雲端備用執行失敗（{mode}）\n{type(e).__name__}: {str(e)[:150]}")
             Path(os.environ.get("RUNNER_TEMP", ROOT), "told").touch()  # 工作流程看到它，就不再重複通知
         raise
 

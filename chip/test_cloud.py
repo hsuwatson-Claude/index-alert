@@ -17,7 +17,7 @@ DAY = date(2027, 1, 4)
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.sent, self.made = [], []
+        self.sent, self.made, self.days = [], [], []
         self.html = self.tmp / "r.html"
         self.html.write_text("<p>a</p>\n<p>b</p>\n", "utf-8")
         self.local = None  # 本機發布的內容
@@ -33,7 +33,7 @@ class Base(unittest.TestCase):
         self.enterContext(mock.patch.object(cloud.tracker, "log", lambda m: None))
         self.enterContext(mock.patch.object(cloud.tracker, "notify"))
         self.enterContext(mock.patch.object(cloud.tracker, "noon", self.make))
-        self.enterContext(mock.patch.object(cloud.tracker, "evening_report", lambda d, a: self.make(a)))
+        self.enterContext(mock.patch.object(cloud.tracker, "evening_report", self.make_evening))
         self.enterContext(mock.patch.object(cloud.tracker, "wait_for_chips", lambda d: self.open))
         self.enterContext(mock.patch.object(cloud.tracker.md, "fetch_realtime",
                                             lambda s: {"2330": {"date": DAY if self.open else date(2026, 12, 31)}}))
@@ -41,6 +41,10 @@ class Base(unittest.TestCase):
 
     def on_sleep(self, s):
         self.slept += s
+
+    def make_evening(self, d, args):
+        self.days.append(d)
+        self.make(args)
 
     def make(self, args):
         self.made.append(1)
@@ -110,9 +114,15 @@ class Decide(Base):
         self.assertEqual(len(self.sent), 1)
         self.assertIn("沒發", self.sent[0][0])
 
-    def test_晚上拖到隔天就不處理(self):
-        self.go("evening", "00:15")
-        self.assertEqual((self.sent, self.made), ([], []))
+    def test_晚上拖到半夜_處理前一天(self):
+        self.go("evening", "03:05")
+        self.assertEqual((len(self.sent), self.days), (1, [date(2027, 1, 3)]))
+        self.assertTrue((self.tmp / "state" / "2027-01-03_evening.html").exists())
+
+    def test_晚上拖到半夜_本機前一天發過就不發(self):
+        self.local = b"x"
+        self.go("evening", "03:05")
+        self.assertEqual(self.sent, [])
 
     def test_試跑絕不發送(self):
         self.live = False
@@ -142,6 +152,66 @@ class Retry(Base):
         self.assertEqual((len(self.made), len(self.sent)), (3, 1))
         self.assertIn("執行失敗", self.sent[0][0])
         self.assertTrue((self.tmp / "told").exists())
+
+
+    def test_本機發過_雲端自己失敗就不吵(self):
+        self.local = b"x"
+        with mock.patch.object(cloud.tracker, "wait_for_chips", side_effect=RuntimeError("一直沒有公布")), \
+                self.assertRaises(RuntimeError):
+            self.go("evening", "20:30")
+        self.assertEqual(self.sent, [])
+
+    def test_同一件事只講一次失敗(self):
+        self.fail = 99
+        for t in ("12:10", "12:25"):
+            with self.assertRaises(RuntimeError):
+                self.go("noon", t)
+        self.go("noon", "20:00")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_失敗過_下一次成功還是要發(self):
+        self.fail = 3
+        with self.assertRaises(RuntimeError):
+            self.go("noon", "12:10")
+        self.go("noon", "12:25")
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[1][0].startswith("☁️"))
+
+
+class Tpex(unittest.TestCase):
+    """櫃買中心連不上時，用真的 load_day 跑，只換掉網路"""
+    def load(self, d, twse_has_data):
+        def get_json(url, params):
+            if "tpex" in url:
+                raise requests.ConnectionError("連不上")
+            if not twse_has_data:
+                return {"stat": "很抱歉，沒有符合條件的資料!"}
+            return {"stat": "OK", "date": f"{d:%Y%m%d}", "tables": [], "data": []}
+        md = cloud.tracker.md
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(md, "CACHE", Path(t)), \
+                mock.patch.object(md, "get_json", get_json):
+            return md.load_day(d)
+
+    def test_證交所也沒資料_當作休市(self):
+        self.assertEqual(self.load(date(2026, 12, 25), False), {"closed": True})
+
+    def test_證交所有資料_不能當作休市(self):
+        with self.assertRaises(requests.ConnectionError):
+            self.load(date(2026, 12, 24), True)
+
+    def test_除權息表抓不到會再試(self):
+        n = []
+
+        def get_json(url, params):
+            n.append(url)
+            if "tpex" in url and len(n) < 4:
+                raise requests.ConnectionError("連不上")
+            row = ["115/12/24", "2330", "", "100", "", "", "", "", "", "99", "", "98"]
+            return {"data": [row], "tables": [{"data": [row]}]}
+        with mock.patch.object(cloud.tracker.md, "get_json", get_json), mock.patch.object(cloud.time, "sleep"), \
+                mock.patch.object(cloud.tracker, "log", lambda m: None):
+            ex, warnings = cloud.tracker.load_ex(DAY, DAY)
+        self.assertEqual((len(ex), warnings), (1, []))
 
 
 class Compare(Base):
