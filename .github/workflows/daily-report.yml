@@ -59,7 +59,12 @@ jobs:
       - name: 產生報告
         env:
           EDITION: ${{ github.event.schedule == '30 21 * * 1-5' && 'morning' || github.event.schedule == '35 5 * * 1-5' && 'afternoon' || inputs.edition }}
-        run: python -W ignore report.py --edition "$EDITION" --wait-minutes 60 --link-base "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
+        # 備援常晚好幾小時才跑，那時資料早該有了。還沒有多半是休市，再等只會佔住網站發布，卡住其他報告上傳
+        run: |
+          wait=60
+          late=$([ "$EDITION" = morning ] && echo 7 || echo 15)
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$(TZ=Asia/Taipei date +%-H)" -ge "$late" ]; then wait=0; fi
+          python -W ignore report.py --edition "$EDITION" --wait-minutes "$wait" --link-base "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/"
 
       - name: 把報告存回 repo（保留歷史）
         run: |
@@ -67,6 +72,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add site
           git commit -m "報告 $(TZ=Asia/Taipei date +%F_%H%M)" || echo "沒有新報告"
+          git pull --rebase origin main   # 執行期間可能有別的報告上傳，不先更新會被拒絕，也會把舊網頁發布回去
           git push
 
       # 第 1 個 = 自己（TELEGRAM_CHAT_ID），第 2 個 = 群組（TELEGRAM_GROUP_CHAT_ID，沒設定就只送自己）
